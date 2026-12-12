@@ -9,6 +9,7 @@ const HELP_TEXT = [
     "**/status** — status semua handler",
     "**/ranking** — leaderboard handler",
     "**/review** `rating` `comment` `[handler]` — review jasa yang sudah selesai (buyer)",
+    "**/afk** `[reason]` — set status AFK (otomatis dicabut saat chat lagi)",
     "**/autopost** `[channel]` — buka panel AutoPost",
     "**/help** — daftar command"
 ].join("\n");

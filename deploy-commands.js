@@ -135,6 +135,17 @@ const commands = [
                 .setRequired(false)
         ),
 
+    // /afk untuk set status AFK beserta alasan
+    new SlashCommandBuilder()
+        .setName("afk")
+        .setDescription("Set status AFK dengan alasan")
+        .addStringOption(option =>
+            option.setName("reason")
+                .setDescription("Alasan AFK (opsional)")
+                .setRequired(false)
+                .setMaxLength(200)
+        ),
+
     // /autopost dengan opsi channel target (owner-only di handler)
     new SlashCommandBuilder()
         .setName("autopost")

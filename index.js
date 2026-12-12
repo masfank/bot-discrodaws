@@ -32,11 +32,13 @@ const fs = require("fs");
 const path = require("path");
 const { Client, Collection, GatewayIntentBits, IntentsBitField } = require("discord.js");
 const handlerData = require("./Data/handlerData");
+const { handleAfkMessage } = require("./lib/afk");
 
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
-        GatewayIntentBits.GuildMembers
+        GatewayIntentBits.GuildMembers,
+        GatewayIntentBits.GuildMessages
     ]
 });
 
@@ -57,7 +59,10 @@ client.on("shardDisconnect", async (event) => {
             "aktifkan Server Members Intent lalu restart bot supaya auto-detect role handler jalan penuh."
         );
         try {
-            client.options.intents = new IntentsBitField([GatewayIntentBits.Guilds]);
+            client.options.intents = new IntentsBitField([
+                GatewayIntentBits.Guilds,
+                GatewayIntentBits.GuildMessages
+            ]);
             if (client.ws._ws) {
                 await client.ws._ws.destroy().catch(() => {});
                 client.ws._ws = null;
@@ -82,6 +87,13 @@ client.on("guildMemberUpdate", (_oldMember, newMember) => {
 
 client.on("guildMemberRemove", (member) => {
     handlerData.syncSingleMemberRole(member, { removedFromGuild: true });
+});
+
+// ================= MESSAGE HANDLER (AFK) =================
+client.on("messageCreate", (message) => {
+    handleAfkMessage(message).catch((err) => {
+        console.error("❌ AFK message handler error:", err);
+    });
 });
 
 client.commands = new Collection();
