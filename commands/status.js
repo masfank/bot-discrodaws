@@ -15,6 +15,12 @@ module.exports = {
                 });
             }
 
+            await interaction.deferReply({ flags: 64 });
+
+            // Sinkronkan pemegang role handler dari server agar member ber-role
+            // langsung terdeteksi sebagai Offline sebelum mereka /join.
+            await handler.syncGuildRoleHandlers(interaction.guild, { notify: true }).catch(() => null);
+
             // Builder yang sama dipakai board announcement (admin/handlerBoard.js),
             // jadi tampilan /status dan board selalu konsisten — termasuk emoji
             // grup yang dicustom dari admin panel.
@@ -24,7 +30,7 @@ module.exports = {
                 note: config.getStatusNoteForBoard()
             });
 
-            await interaction.reply({
+            await interaction.editReply({
                 components: payload.components,
                 flags: payload.flags
             });

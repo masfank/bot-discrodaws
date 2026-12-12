@@ -538,6 +538,260 @@ async function syncFromRankingChannel(guild) {
     return { updated, entries };
 }
 
+// ================= SYNC ROLE HANDLER DARI SERVER =================
+const ROLE_SYNC_TTL_MS = 30 * 1000;
+const lastRoleSyncByGuild = new Map();
+let warnedMissingMembersIntent = false;
+
+/** Cek apakah GuildMember memegang roleId tertentu (mendukung cache & raw _roles). */
+function memberHasRole(member, roleId) {
+    if (!member || !roleId) return false;
+    if (member.roles && member.roles.cache && typeof member.roles.cache.has === "function") {
+        return member.roles.cache.has(roleId);
+    }
+    if (Array.isArray(member._roles)) {
+        return member._roles.includes(roleId);
+    }
+    return false;
+}
+
+/**
+ * Sinkronkan daftar userId pemilik role handler ke data lokal.
+ * - Member ber-role yang belum tercatat ditambahkan otomatis (status Offline 0/0, totalDone 0).
+ * - Bila pruneUnjoined=true (hasil full scan server): entry yang tidak lagi memegang role
+ *   dihapus jika totalDone=0 & tanpa job aktif, atau di-offline-kan jika punya riwayat totalDone.
+ *
+ * @param {Iterable<string>} roleMemberIds
+ * @param {{pruneUnjoined?: boolean, allowEmptyPrune?: boolean, notify?: boolean}} [opts]
+ */
+function syncRoleMembers(roleMemberIds, opts = {}) {
+    const pruneUnjoined = Boolean(opts.pruneUnjoined);
+    const allowEmptyPrune = Boolean(opts.allowEmptyPrune);
+    const notify = opts.notify !== false;
+
+    const idSet = new Set();
+    for (const rawId of roleMemberIds || []) {
+        const id = String(rawId || "").trim();
+        if (/^\d{5,25}$/.test(id)) idSet.add(id);
+    }
+
+    let added = 0;
+    let removed = 0;
+    let offlined = 0;
+
+    for (const userId of idSet) {
+        if (!handlers.has(userId)) {
+            handlers.set(userId, {
+                maxJob: 0,
+                currentJob: 0,
+                jobs: [],
+                services: [],
+                totalDone: 0
+            });
+            added++;
+        }
+    }
+
+    if (pruneUnjoined && (idSet.size > 0 || allowEmptyPrune)) {
+        for (const [userId, data] of [...handlers.entries()]) {
+            if (idSet.has(userId)) continue;
+            const totalDone = Number(data.totalDone) || 0;
+            const activeJobs = Array.isArray(data.jobs) ? data.jobs.length : 0;
+            const hasServices = Array.isArray(data.services) && data.services.length > 0;
+
+            if (totalDone === 0 && activeJobs === 0) {
+                handlers.delete(userId);
+                removed++;
+            } else if (data.maxJob > 0 || activeJobs > 0 || hasServices) {
+                data.maxJob = 0;
+                data.currentJob = 0;
+                data.jobs = [];
+                data.services = [];
+                offlined++;
+            }
+        }
+    }
+
+    const changed = added > 0 || removed > 0 || offlined > 0;
+    if (changed) {
+        saveData();
+        if (notify) notifyBoardChanged();
+        console.log(`👥 Sync role handler: +${added} baru, -${removed} dihapus, ${offlined} di-offline-kan (total role: ${idSet.size}).`);
+    }
+
+    return { added, removed, offlined, totalRoleMembers: idSet.size, changed };
+}
+
+/**
+ * Update 1 member secara instan (dipakai event guildMemberAdd/Update/Remove & interaction).
+ * @param {object} member Discord GuildMember
+ * @param {{removedFromGuild?: boolean}} [opts]
+ * @returns {boolean} true bila ada perubahan data
+ */
+function syncSingleMemberRole(member, opts = {}) {
+    const roleId = require("./config").getConfig().handlerRoleId;
+    if (!roleId || !member) return false;
+    if (member.user && member.user.bot) return false;
+
+    const userId = String(member.id || (member.user && member.user.id) || "").trim();
+    if (!/^\d{5,25}$/.test(userId)) return false;
+
+    const hasRole = !opts.removedFromGuild && memberHasRole(member, roleId);
+
+    if (hasRole) {
+        if (handlers.has(userId)) return false;
+        handlers.set(userId, {
+            maxJob: 0,
+            currentJob: 0,
+            jobs: [],
+            services: [],
+            totalDone: 0
+        });
+        saveData();
+        notifyBoardChanged();
+        console.log(`👥 Role handler terdeteksi otomatis: ${userId}`);
+        return true;
+    }
+
+    if (!handlers.has(userId)) return false;
+    const data = handlers.get(userId);
+    const totalDone = Number(data.totalDone) || 0;
+    const activeJobs = Array.isArray(data.jobs) ? data.jobs.length : 0;
+    const hasServices = Array.isArray(data.services) && data.services.length > 0;
+
+    if (totalDone === 0 && activeJobs === 0) {
+        handlers.delete(userId);
+        saveData();
+        notifyBoardChanged();
+        return true;
+    }
+    if (data.maxJob > 0 || activeJobs > 0 || hasServices) {
+        data.maxJob = 0;
+        data.currentJob = 0;
+        data.jobs = [];
+        data.services = [];
+        saveData();
+        notifyBoardChanged();
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Scan member Discord di guild yang memegang handlerRoleId, lalu sinkronkan ke handlerData.
+ * Aman terhadap guild stub (test) maupun ketika Server Members Intent belum dinyalakan.
+ *
+ * @param {object} guild Discord Guild
+ * @param {{force?: boolean, notify?: boolean}} [opts]
+ */
+async function syncGuildRoleHandlers(guild, opts = {}) {
+    const roleId = require("./config").getConfig().handlerRoleId;
+    if (!roleId || !guild || !guild.members) {
+        return { synced: false, added: 0, removed: 0, offlined: 0 };
+    }
+
+    const canList = typeof guild.members.list === "function";
+    const canFetch = typeof guild.members.fetch === "function";
+    if (!canList && !canFetch) {
+        return { synced: false, added: 0, removed: 0, offlined: 0 };
+    }
+
+    const cacheKey = `${guild.id || "default"}:${roleId}`;
+    const now = Date.now();
+    const lastAt = lastRoleSyncByGuild.get(cacheKey) || 0;
+    if (!opts.force && now - lastAt < ROLE_SYNC_TTL_MS) {
+        return { synced: true, cached: true, added: 0, removed: 0, offlined: 0 };
+    }
+
+    let membersCollection = null;
+    let fullListFetched = false;
+
+    if (canList) {
+        try {
+            const all = new Map();
+            let after;
+            for (let page = 0; page < 20; page++) {
+                const batch = await guild.members.list({ limit: 1000, ...(after ? { after } : {}) });
+                if (!batch || batch.size === 0) break;
+                for (const [id, m] of batch) all.set(id, m);
+                if (batch.size < 1000) break;
+                after = batch.lastKey ? batch.lastKey() : [...batch.keys()].pop();
+                if (!after) break;
+            }
+            membersCollection = all;
+            fullListFetched = true;
+            warnedMissingMembersIntent = false;
+        } catch (err) {
+            if (!warnedMissingMembersIntent) {
+                warnedMissingMembersIntent = true;
+                console.warn(
+                    `⚠️ Gagal list semua member server (${err.message}). ` +
+                    `Pastikan "Server Members Intent" aktif di Discord Developer Portal (Bot > Privileged Gateway Intents).`
+                );
+            }
+        }
+    }
+
+    if (!fullListFetched && canFetch) {
+        const hasMembersIntent = Boolean(
+            guild.client &&
+            guild.client.options &&
+            guild.client.options.intents &&
+            typeof guild.client.options.intents.has === "function" &&
+            guild.client.options.intents.has(2) // GatewayIntentBits.GuildMembers = 1 << 1 = 2
+        );
+        if (hasMembersIntent) {
+            try {
+                membersCollection = await guild.members.fetch({ time: 10000 });
+                fullListFetched = true;
+            } catch (err) {
+                console.warn("⚠️ Fetch member via gateway gagal:", err.message);
+            }
+        }
+    }
+
+    // Fallback ke member yang sudah ada di cache bila full list gagal (tanpa prune).
+    if (!membersCollection && guild.members.cache && typeof guild.members.cache.values === "function") {
+        membersCollection = guild.members.cache;
+    }
+    if (!membersCollection) {
+        return { synced: false, added: 0, removed: 0, offlined: 0 };
+    }
+
+    if (fullListFetched) {
+        lastRoleSyncByGuild.set(cacheKey, now);
+    }
+
+    const holderIds = [];
+    for (const member of membersCollection.values()) {
+        if (!member || (member.user && member.user.bot)) continue;
+        const id = member.id || (member.user && member.user.id);
+        if (id && memberHasRole(member, roleId)) {
+            holderIds.push(String(id));
+        }
+    }
+
+    // Bila hasil 0 orang, pastikan role-nya memang ada di guild sebelum mengizinkan prune
+    // (mencegah data terhapus jika admin salah ketik Role ID).
+    let roleExists = false;
+    if (fullListFetched && holderIds.length === 0 && guild.roles) {
+        if (guild.roles.cache && typeof guild.roles.cache.has === "function" && guild.roles.cache.has(roleId)) {
+            roleExists = true;
+        } else if (typeof guild.roles.fetch === "function") {
+            const fetchedRole = await guild.roles.fetch(roleId).catch(() => null);
+            roleExists = Boolean(fetchedRole);
+        }
+    }
+
+    const res = syncRoleMembers(holderIds, {
+        pruneUnjoined: fullListFetched,
+        allowEmptyPrune: roleExists,
+        notify: opts.notify !== false
+    });
+
+    return { synced: fullListFetched, ...res };
+}
+
 // ================= INIT =================
 loadData();
 
@@ -564,5 +818,8 @@ module.exports = {
     exportData,
     importData,
     parseLeaderboard,
-    syncFromRankingChannel
+    syncFromRankingChannel,
+    syncRoleMembers,
+    syncSingleMemberRole,
+    syncGuildRoleHandlers
 };

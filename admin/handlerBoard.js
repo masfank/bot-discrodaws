@@ -66,7 +66,15 @@ function setClient(client) {
     discordClient = client;
     if (!client) return;
 
-    const onReady = () => {
+    const onReady = async () => {
+        // Sinkronkan semua pemilik role handler di server saat bot siap,
+        // sebelum publish awal board announcement.
+        if (client.guilds && client.guilds.cache) {
+            for (const [, g] of client.guilds.cache) {
+                await handler.syncGuildRoleHandlers(g, { force: true, notify: false }).catch(() => null);
+            }
+        }
+
         // Ada perubahan yang tertahan saat offline → flush sekarang.
         if (dirtyWhileOffline) {
             dirtyWhileOffline = false;
@@ -219,6 +227,15 @@ async function publishNow(opts = {}) {
             lastError = `Bot tidak punya izin kirim pesan di #${channel.name || channelId}.`;
             if (!silent) console.warn(`⚠️ Status board: ${lastError}`);
             return { ok: false, error: lastError };
+        }
+
+        // Sinkronkan member pemegang role handler sebelum menyusun board.
+        // Tombol manual (!silent) memaksa scan ulang ke Discord tanpa menunggu TTL cache.
+        if (channel.guild) {
+            await handler.syncGuildRoleHandlers(channel.guild, {
+                force: !silent,
+                notify: false
+            }).catch(() => null);
         }
 
         const payload = buildPayload();

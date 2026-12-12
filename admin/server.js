@@ -286,6 +286,14 @@ app.put("/api/config/max-job", requireAuth, async (req, res) => {
 app.put("/api/config", requireAuth, (req, res) => {
     try {
         const updated = config.updateConfig(req.body || {});
+        // handlerRoleId berubah → langsung scan ulang pemegang role baru di Discord.
+        if (req.body && req.body.handlerRoleId !== undefined && discordClient && discordClient.isReady()) {
+            const targetGuild = (process.env.GUILD_ID && discordClient.guilds.cache.get(process.env.GUILD_ID))
+                || discordClient.guilds.cache.first();
+            if (targetGuild) {
+                handler.syncGuildRoleHandlers(targetGuild, { force: true, notify: true }).catch(() => null);
+            }
+        }
         // announcementChannelId bisa berubah → simpan ke handlerData agar board ikut.
         if (req.body && req.body.announcementChannelId !== undefined) {
             const channelId = String(req.body.announcementChannelId).trim();
@@ -852,7 +860,17 @@ async function refreshEntryPanels() {
 }
 
 // ================= HANDLER ROUTES =================
-app.get("/api/handlers", requireAuth, (req, res) => {
+app.get("/api/handlers", requireAuth, async (req, res) => {
+    if (discordClient && discordClient.isReady()) {
+        const targetGuild = (process.env.GUILD_ID && discordClient.guilds.cache.get(process.env.GUILD_ID))
+            || discordClient.guilds.cache.first();
+        if (targetGuild) {
+            await handler.syncGuildRoleHandlers(targetGuild, {
+                force: req.query.sync === "1",
+                notify: true
+            }).catch(() => null);
+        }
+    }
     res.json({ success: true, data: handler.getAllHandlers() });
 });
 

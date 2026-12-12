@@ -8,7 +8,7 @@ module.exports = {
 
     async execute(interaction) {
         try {
-            await interaction.deferReply();
+            await interaction.deferReply({ flags: 64 });
             if (!interaction.guild) {
                 return interaction.editReply({
                     content: "❌ Command ini hanya bisa digunakan di server."
@@ -17,6 +17,10 @@ module.exports = {
 
             // Guard: khusus handler (superuser selalu lolos).
             if (!(await guard.requireHandler(interaction))) return;
+
+            // Sinkronkan pemegang role handler dari server agar member ber-role
+            // langsung muncul walau belum pernah menjalankan /join.
+            await handler.syncGuildRoleHandlers(interaction.guild, { notify: true }).catch(() => null);
 
             // Leaderboard permanent ada di board announcement gabungan
             // (admin/handlerBoard.js). /ranking cukup menampilkan preview
